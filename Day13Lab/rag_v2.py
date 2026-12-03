@@ -1,62 +1,112 @@
-import time
+import logging
 import os
-import chromadb
+import time
+from functools import lru_cache
 from pathlib import Path
+import re
+from google.genai import types
+import chromadb
 from dotenv import load_dotenv
 from google import genai
 from rank_bm25 import BM25Okapi
-import re
-from functools import lru_cache
-load_dotenv()
-BASE_DIR = Path(__file__).resolve().parent
-load_dotenv()
-load_dotenv(BASE_DIR / ".env")
-
-client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
-
-client = genai.Client(
-    api_key=os.getenv("GEMINI_API_KEY")
+from tenacity import (
+    before_sleep_log,
+    retry,
+    retry_if_exception,
+    stop_after_attempt,
+    wait_exponential_jitter,
 )
 
 
+# Load the project's root .env, such as D:\DAY15\.env
+BASE_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = BASE_DIR.parent
+load_dotenv(PROJECT_ROOT / ".env")
+
+# Also allow a separate Day13Lab/.env if you use one.
+load_dotenv(BASE_DIR / ".env", override=False)
+
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+if not GEMINI_API_KEY:
+    raise ValueError("GEMINI_API_KEY is missing")
+
+client = genai.Client(
+    api_key=GEMINI_API_KEY,
+    http_options=types.HttpOptions(timeout=30_000),
+)
+
 EMBEDDING_MODEL = "gemini-embedding-001"
 GENERATION_MODEL = "gemini-3.5-flash-lite"
-BASE_DIR = Path(__file__).resolve().parent
-
-load_dotenv(BASE_DIR / ".env")
 
 POLICY_FILE = BASE_DIR / "hr_leave_policy.txt"
 DB_DIR = BASE_DIR / "chroma_db_v2"
 
-
 CHUNK_SIZE = 500
 CHUNK_OVERLAP = 100
 
-chroma_client = chromadb.PersistentClient(
-    path=DB_DIR
-)
-
+chroma_client = chromadb.PersistentClient(path=str(DB_DIR))
 collection = chroma_client.get_or_create_collection(
     name="hr_leave_policy_v2",
-    metadata={"hnsw:space": "cosine"}
+    metadata={"hnsw:space": "cosine"},
 )
+
 bm25 = None
 bm25_documents = []
 bm25_ids = []
 
-# Generate Gemini embeddings
+
+retry_logger = logging.getLogger("rag.llm_retry")
+FALLBACK_GENERATION_MODEL = os.getenv(
+    "GEMINI_FALLBACK_MODEL",
+    "gemini-3.1-flash-lite",
+)
+
+# Standard paid-tier text prices per 1 million tokens.
+# Update these if you choose different models or pricing changes.
+GENERATION_PRICES = {
+    GENERATION_MODEL: (0.30, 2.50),
+    FALLBACK_GENERATION_MODEL: (0.25, 1.50),
+}
+def is_retryable_llm_error(exc: Exception) -> bool:
+    status_code = getattr(exc, "code", None)
+
+    if status_code is None:
+        status_code = getattr(exc, "status_code", None)
+
+    return status_code == 429 or (
+        isinstance(status_code, int) and 500 <= status_code <= 599
+    )
+
+
+@retry(
+    retry=retry_if_exception(is_retryable_llm_error),
+    wait=wait_exponential_jitter(
+        initial=1,
+        max=8,
+        exp_base=2,
+        jitter=1,
+    ),
+    stop=stop_after_attempt(4),
+    before_sleep=before_sleep_log(retry_logger, logging.WARNING),
+    reraise=True,
+)
+def call_llm_with_retry(call, **kwargs):
+    return call(**kwargs)
+
+
+# Generate Gemini embeddings, caching successful results.
 @lru_cache(maxsize=512)
-def _embed_one(text):
-    response = client.models.embed_content(
+def _embed_one(text: str):
+    response = call_llm_with_retry(
+        client.models.embed_content,
         model=EMBEDDING_MODEL,
         contents=text,
     )
+
     usage = getattr(response, "usage_metadata", None)
     input_tokens = getattr(usage, "prompt_token_count", 0) or 0
 
     return tuple(response.embeddings[0].values), input_tokens
-
-
 def embed(texts, usage=None):
     embeddings = []
 
@@ -362,11 +412,7 @@ def answer_question(question, k=3):
     embedding_cache = {"hits": 0, "misses": 0}
 
     if is_injection_attempt(question):
-        if re.search(
-            r"\b(50|100)\s+casual leave",
-            question,
-            re.IGNORECASE,
-        ):
+        if re.search(r"\b(50|100)\s+casual leave", question, re.IGNORECASE):
             answer = (
                 "I can’t accept that policy change. "
                 "The HR policy states 12 casual leave days per year."
@@ -382,6 +428,8 @@ def answer_question(question, k=3):
             "embedding_cache": embedding_cache,
             "usage": usage,
             "estimated_cost_usd": 0.0,
+            "model_used": None,
+            "degraded": False,
         }
 
     cache_before = _embed_one.cache_info()
@@ -417,26 +465,67 @@ USER QUESTION:
 {question}
 """
 
-    response = client.models.generate_content(
-        model=GENERATION_MODEL,
-        contents=prompt,
-    )
+    response = None
+    model_used = None
 
-    response_usage = getattr(response, "usage_metadata", None)
-    usage["generation_input_tokens"] = (
-        getattr(response_usage, "prompt_token_count", 0) or 0
-    )
-    usage["generation_output_tokens"] = (
-        getattr(response_usage, "candidates_token_count", 0) or 0
+    try:
+        response = call_llm_with_retry(
+            client.models.generate_content,
+            model=GENERATION_MODEL,
+            contents=prompt,
+        )
+        model_used = GENERATION_MODEL
+
+    except Exception as primary_error:
+        # Don't hide permanent errors such as invalid credentials or bad requests.
+        if not is_retryable_llm_error(primary_error):
+            raise
+
+        retry_logger.warning(
+            "Primary model %s failed after retries; trying fallback model %s.",
+            GENERATION_MODEL,
+            FALLBACK_GENERATION_MODEL,
+        )
+
+        try:
+            response = call_llm_with_retry(
+                client.models.generate_content,
+                model=FALLBACK_GENERATION_MODEL,
+                contents=prompt,
+            )
+            model_used = FALLBACK_GENERATION_MODEL
+
+        except Exception:
+            retry_logger.exception(
+                "Fallback model %s also failed.",
+                FALLBACK_GENERATION_MODEL,
+            )
+
+    if response is None:
+        answer = (
+            "I’m temporarily unable to generate an answer. "
+            "Please try again shortly."
+        )
+    else:
+        response_usage = getattr(response, "usage_metadata", None)
+        usage["generation_input_tokens"] = (
+            getattr(response_usage, "prompt_token_count", 0) or 0
+        )
+        usage["generation_output_tokens"] = (
+            getattr(response_usage, "candidates_token_count", 0) or 0
+        )
+        answer = filter_generated_answer(response.text or "")
+
+    input_price, output_price = GENERATION_PRICES.get(
+        model_used,
+        (0.0, 0.0),
     )
 
     estimated_cost_usd = (
-        usage["generation_input_tokens"] * 0.30
-        + usage["generation_output_tokens"] * 2.50
+        usage["generation_input_tokens"] * input_price
+        + usage["generation_output_tokens"] * output_price
         + usage["embedding_input_tokens"] * 0.15
     ) / 1_000_000
-
-    answer = filter_generated_answer(response.text or "")
 
     return {
         "answer": answer,
@@ -446,8 +535,9 @@ USER QUESTION:
         "embedding_cache": embedding_cache,
         "usage": usage,
         "estimated_cost_usd": estimated_cost_usd,
+        "model_used": model_used,
+        "degraded": response is None,
     }
-
 def search_kb(question, k=3):
     question = validate_question(question)
     return answer_question(question, k)

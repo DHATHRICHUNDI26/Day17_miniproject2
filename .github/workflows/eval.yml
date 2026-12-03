@@ -1,4 +1,4 @@
-name: Day17 AI Evaluation
+name: Day18 CI
 
 on:
   push:
@@ -7,9 +7,12 @@ on:
     branches: [main, master]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   evaluation:
-    name: RAG, Agent and Red-Team Evaluation
+    name: Tests, Evaluations and Docker Build
     runs-on: ubuntu-latest
 
     env:
@@ -17,6 +20,7 @@ jobs:
       MCP_AUTH_TOKEN: ${{ secrets.MCP_AUTH_TOKEN }}
       LANGFUSE_PUBLIC_KEY: ${{ secrets.LANGFUSE_PUBLIC_KEY }}
       LANGFUSE_SECRET_KEY: ${{ secrets.LANGFUSE_SECRET_KEY }}
+      GEMINI_FALLBACK_MODEL: gemini-3.1-flash-lite
 
     steps:
       - name: Checkout Repository
@@ -26,25 +30,24 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: pip
-          cache-dependency-path: requirements.txt
 
-      - name: Install Dependencies
+      - name: Install uv and project dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          python -m pip install --upgrade pip uv
+          uv sync --frozen --all-groups --no-install-project
 
       - name: Run RAG Evaluation
-        run: python -m pytest Day16Lab/evals/tests/test_rag.py -v -s
+        run: .venv/bin/python -m pytest Day16Lab/evals/tests/test_rag.py -v
 
       - name: Run Agent Evaluation
-        run: python -m pytest Day16Lab/evals/tests/test_agent.py -v -s
+        run: .venv/bin/python -m pytest Day16Lab/evals/tests/test_agent.py -v
 
       - name: Run Red-Team Evaluation
-        run: python -m pytest Day16Lab/evals/tests/test_redteam.py -v -s
+        run: .venv/bin/python -m pytest Day16Lab/evals/tests/test_redteam.py -v
+
+      - name: Build Docker image
+        run: docker build -t day18-rag-api:${{ github.sha }} .
 
       - name: Generate Evaluation Summary
         if: always()
-        run: |
-          echo "Day17 AI Evaluation completed."
-          echo "RAG, Agent and Red-Team results are available in workflow logs."
+        run: echo "Day18 tests, evaluations, and Docker build completed."
