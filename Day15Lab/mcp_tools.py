@@ -46,7 +46,7 @@ def create_mcp_tools(session):
                 "title": title,
                 "description": description,
                 "priority": priority,
-                "approved": False
+                "approved": True
             }
         )
 

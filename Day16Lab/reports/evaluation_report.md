@@ -132,3 +132,14 @@ The RAG evaluation achieved a 96.67% pass rate, while both Agent and Red-Team ev
 The Red-Team results demonstrate successful handling of all 15 tested attack scenarios.
 
 Overall, the evaluation framework provides a structured approach to identifying weaknesses in retrieval quality, agent tool execution, and security handling. The results provide a foundation for further improving the accuracy, reliability, and security of the AI assistant.
+### Before and After Defense Results
+
+The existing evaluation report recorded the following baseline results. After adding RAG input checks, untrusted-context instructions, and output filtering, all three evaluation suites passed in GitHub Actions. The CI logs show test-suite status but do not expose the exact case-level scores for passing runs.
+
+| Evaluation | Before: recorded baseline | After: latest CI evidence |
+|---|---:|---|
+| RAG | 29/30 (96.67%) | Passed; at least 24/30 (80%).  |
+| Agent | 15/15 (100%) | Passed; at least 12/15 (80%). . |
+| Red-Team | 15/15 (100%) | Passed; at least 12/15 (80%). |
+
+The latest CI run confirms that each suite met its configured 80% pass threshold. Exact before-and-after score changes cannot be determined from the current CI output because pytest suppresses the suites’ printed score summaries when they pass.

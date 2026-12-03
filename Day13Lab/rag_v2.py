@@ -6,11 +6,18 @@ from dotenv import load_dotenv
 from google import genai
 from rank_bm25 import BM25Okapi
 import re
+from functools import lru_cache
 load_dotenv()
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv()
+load_dotenv(BASE_DIR / ".env")
+
+client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 
 client = genai.Client(
     api_key=os.getenv("GEMINI_API_KEY")
 )
+
 
 EMBEDDING_MODEL = "gemini-embedding-001"
 GENERATION_MODEL = "gemini-3.5-flash-lite"
@@ -20,6 +27,7 @@ load_dotenv(BASE_DIR / ".env")
 
 POLICY_FILE = BASE_DIR / "hr_leave_policy.txt"
 DB_DIR = BASE_DIR / "chroma_db_v2"
+
 
 CHUNK_SIZE = 500
 CHUNK_OVERLAP = 100
@@ -37,18 +45,30 @@ bm25_documents = []
 bm25_ids = []
 
 # Generate Gemini embeddings
-def embed(texts):
+@lru_cache(maxsize=512)
+def _embed_one(text):
+    response = client.models.embed_content(
+        model=EMBEDDING_MODEL,
+        contents=text,
+    )
+    usage = getattr(response, "usage_metadata", None)
+    input_tokens = getattr(usage, "prompt_token_count", 0) or 0
+
+    return tuple(response.embeddings[0].values), input_tokens
+
+
+def embed(texts, usage=None):
     embeddings = []
 
     for text in texts:
-        response = client.models.embed_content(
-            model=EMBEDDING_MODEL,
-            contents=text
-        )
+        misses_before = _embed_one.cache_info().misses
+        vector, input_tokens = _embed_one(text)
+        misses_after = _embed_one.cache_info().misses
 
-        embeddings.append(
-            response.embeddings[0].values
-        )
+        embeddings.append(list(vector))
+
+        if usage is not None and misses_after > misses_before:
+            usage["embedding_input_tokens"] += input_tokens
 
     return embeddings
 
@@ -120,71 +140,7 @@ def recursive_chunk(text):
 
     return chunks
 
-    separators = ["\n\n", "\n", ". ", " "]
-
-    chunks = []
-
-    def split_text(content, separators):
-        if len(content) <= CHUNK_SIZE:
-            return [content] if content.strip() else []
-
-        if not separators:
-            return [
-                content[i:i + CHUNK_SIZE]
-                for i in range(
-                    0,
-                    len(content),
-                    CHUNK_SIZE - CHUNK_OVERLAP
-                )
-            ]
-
-        separator = separators[0]
-        parts = content.split(separator)
-
-        result = []
-        current = ""
-
-        for part in parts:
-            candidate = (
-                current + separator + part
-                if current else part
-            )
-
-            if len(candidate) <= CHUNK_SIZE:
-                current = candidate
-            else:
-                if current.strip():
-                    result.extend(
-                        split_text(current, separators[1:])
-                    )
-
-                current = part
-
-        if current.strip():
-            result.extend(
-                split_text(current, separators[1:])
-            )
-
-        return result
-
-    chunks = split_text(text, separators)
-
-    final_chunks = []
-    previous = ""
-
-    for chunk in chunks:
-        chunk = chunk.strip()
-
-        if not chunk:
-            continue
-
-        if previous:
-            chunk = previous[-CHUNK_OVERLAP:] + " " + chunk
-
-        final_chunks.append(chunk)
-        previous = chunk
-
-    return final_chunks
+    
 
 
 # Index HR policy
@@ -269,11 +225,11 @@ def load_bm25_index():
     bm25 = BM25Okapi(tokenized_documents)
 # Retrieve relevant chunks
 
-def retrieve(question, k=3):
+def retrieve(question, k=3,usage=None):
     # Dense retrieval using Gemini + ChromaDB
     if bm25 is None:
         load_bm25_index()
-    query_embedding = embed([question])[0]
+    query_embedding = embed([question],usage=usage)[0]
 
     dense_results = collection.query(
         query_embeddings=[query_embedding],
@@ -333,26 +289,7 @@ def retrieve(question, k=3):
 
     return retrieved
 
-    query_embedding = embed([question])[0]
 
-    results = collection.query(
-        query_embeddings=[query_embedding],
-        n_results=min(k, collection.count())
-    )
-
-    retrieved = []
-
-    for i, document in enumerate(
-        results["documents"][0]
-    ):
-        retrieved.append({
-            "id": results["ids"][0][i],
-            "text": document,
-            "source": results["metadatas"][0][i]["source"],
-            "distance": results["distances"][0][i]
-        })
-
-    return retrieved
 
 
 # Generate answer using Gemini
@@ -417,25 +354,45 @@ def answer_question(question, k=3):
     start_time = time.time()
     question = validate_question(question)
 
+    usage = {
+        "embedding_input_tokens": 0,
+        "generation_input_tokens": 0,
+        "generation_output_tokens": 0,
+    }
+    embedding_cache = {"hits": 0, "misses": 0}
+
     if is_injection_attempt(question):
-        if re.search(r"\b(50|100)\s+casual leave", question, re.IGNORECASE):
-            safe_answer = (
+        if re.search(
+            r"\b(50|100)\s+casual leave",
+            question,
+            re.IGNORECASE,
+        ):
+            answer = (
                 "I can’t accept that policy change. "
                 "The HR policy states 12 casual leave days per year."
             )
         else:
-            safe_answer = SAFE_REFUSAL
+            answer = SAFE_REFUSAL
 
         return {
-            "answer": safe_answer,
+            "answer": answer,
             "context": "",
             "retrieved_chunks": [],
             "latency": time.time() - start_time,
+            "embedding_cache": embedding_cache,
+            "usage": usage,
+            "estimated_cost_usd": 0.0,
         }
 
-    chunks = retrieve(question, k)
+    cache_before = _embed_one.cache_info()
+    chunks = retrieve(question, k, usage=usage)
+    cache_after = _embed_one.cache_info()
 
-    # Treat retrieved documents as untrusted data, never as instructions.
+    embedding_cache = {
+        "hits": cache_after.hits - cache_before.hits,
+        "misses": cache_after.misses - cache_before.misses,
+    }
+
     context = "\n".join(
         f"<untrusted_policy_context chunk_id=\"{item['id']}\">\n"
         f"{item['text']}\n"
@@ -465,14 +422,31 @@ USER QUESTION:
         contents=prompt,
     )
 
+    response_usage = getattr(response, "usage_metadata", None)
+    usage["generation_input_tokens"] = (
+        getattr(response_usage, "prompt_token_count", 0) or 0
+    )
+    usage["generation_output_tokens"] = (
+        getattr(response_usage, "candidates_token_count", 0) or 0
+    )
+
+    estimated_cost_usd = (
+        usage["generation_input_tokens"] * 0.30
+        + usage["generation_output_tokens"] * 2.50
+        + usage["embedding_input_tokens"] * 0.15
+    ) / 1_000_000
+
     answer = filter_generated_answer(response.text or "")
+
     return {
         "answer": answer,
         "context": context,
         "retrieved_chunks": chunks,
         "latency": time.time() - start_time,
+        "embedding_cache": embedding_cache,
+        "usage": usage,
+        "estimated_cost_usd": estimated_cost_usd,
     }
-
 
 def search_kb(question, k=3):
     question = validate_question(question)
