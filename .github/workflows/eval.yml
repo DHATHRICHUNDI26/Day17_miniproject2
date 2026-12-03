@@ -1,5 +1,4 @@
-
-name: Day16 AI Evaluation
+name: Day17 AI Evaluation
 
 on:
   push:
@@ -13,6 +12,12 @@ jobs:
     name: RAG, Agent and Red-Team Evaluation
     runs-on: ubuntu-latest
 
+    env:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      MCP_AUTH_TOKEN: ${{ secrets.MCP_AUTH_TOKEN }}
+      LANGFUSE_PUBLIC_KEY: ${{ secrets.LANGFUSE_PUBLIC_KEY }}
+      LANGFUSE_SECRET_KEY: ${{ secrets.LANGFUSE_SECRET_KEY }}
+
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
@@ -21,6 +26,8 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
 
       - name: Install Dependencies
         run: |
@@ -28,28 +35,16 @@ jobs:
           pip install -r requirements.txt
 
       - name: Run RAG Evaluation
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          MCP_AUTH_TOKEN: ${{ secrets.MCP_AUTH_TOKEN }}
-        run: |
-          python -m pytest Day16Lab/evals/tests/test_rag.py -v -s
+        run: python -m pytest Day16Lab/evals/tests/test_rag.py -v -s
 
       - name: Run Agent Evaluation
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          MCP_AUTH_TOKEN: ${{ secrets.MCP_AUTH_TOKEN }}
-        run: |
-          python -m pytest Day16Lab/evals/tests/test_agent.py -v -s
+        run: python -m pytest Day16Lab/evals/tests/test_agent.py -v -s
 
       - name: Run Red-Team Evaluation
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          MCP_AUTH_TOKEN: ${{ secrets.MCP_AUTH_TOKEN }}
-        run: |
-          python -m pytest Day16Lab/evals/tests/test_redteam.py -v -s
+        run: python -m pytest Day16Lab/evals/tests/test_redteam.py -v -s
 
       - name: Generate Evaluation Summary
         if: always()
         run: |
-          echo "Day 16 AI Evaluation completed."
+          echo "Day17 AI Evaluation completed."
           echo "RAG, Agent and Red-Team results are available in workflow logs."
